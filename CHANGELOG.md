@@ -4,6 +4,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.10.9] — 2026-12-11
+
 ### A sync's errors can be read after the fact
 
 - **`cam doctor` and `cam_status` show what the last sync said.** The error and warning lines of a sync went to stderr only, so a run started by someone else — the scheduled task, or an agent in its sandbox — left "3 error(s) in the last sync" and no way to find out which. They are now kept with the run (`sync_runs.note`, at most 20 lines) and listed under the error count. The one-line freshness note on every MCP answer still carries only the count.
