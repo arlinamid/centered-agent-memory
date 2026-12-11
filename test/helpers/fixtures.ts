@@ -32,7 +32,10 @@ export function makeHarness(now = () => 1_700_000_000_000): Harness {
     cursorStateDb: path.join(dir, "cursor", "state.vscdb"),
     cursorHistory: path.join(dir, "cursor", "History"),
   };
-  for (const p of Object.values(roots)) fs.mkdirSync(p.endsWith(".sqlite") || p.endsWith(".vscdb") ? path.dirname(p) : p, { recursive: true });
+  for (const p of Object.values(roots)) {
+    if (typeof p !== "string") continue;
+    fs.mkdirSync(p.endsWith(".sqlite") || p.endsWith(".vscdb") ? path.dirname(p) : p, { recursive: true });
+  }
 
   const logs: string[] = [];
   const ctx: CollectorCtx = {

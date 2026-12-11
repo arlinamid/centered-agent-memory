@@ -95,6 +95,63 @@ describe("claude code collector", () => {
     expect(s.title_origin).toBe("custom-title");
   });
 
+  it("reads a Claude Code 2.1 title from customTitle", async () => {
+    writeTranscript(h.roots, SLUG, SID, [
+      {
+        type: "custom-title",
+        sessionId: SID,
+        customTitle: "Qwen3 WASM modul",
+      },
+      {
+        type: "user",
+        sessionId: SID,
+        cwd: CWD,
+        entrypoint: "claude-desktop",
+        timestamp: "2026-11-07T07:51:47.139Z",
+        message: { content: "Szeretnék egy wasm modult." },
+      },
+    ]);
+    await claudeCodeCollector.sync(h.ctx);
+    const s = session();
+    expect(s.title).toBe("Qwen3 WASM modul");
+    expect(s.title_origin).toBe("custom-title");
+    expect(s.turn_count).toBe(1);
+  });
+
+  it("reads the title from the custom-title.json sidecar", async () => {
+    writeTranscript(h.roots, SLUG, SID, [
+      {
+        type: "user",
+        sessionId: SID,
+        cwd: CWD,
+        timestamp: "2026-11-07T07:51:47.139Z",
+        message: { content: "Szeretnék egy wasm modult." },
+      },
+    ]);
+    const side = path.join(h.roots.claudeProjects, SLUG, SID);
+    fs.mkdirSync(side, { recursive: true });
+    fs.writeFileSync(path.join(side, "custom-title.json"), JSON.stringify({ customTitle: "Oldalsáv cím" }), "utf8");
+    await claudeCodeCollector.sync(h.ctx);
+    expect(session().title).toBe("Oldalsáv cím");
+    expect(session().title_origin).toBe("custom-title");
+  });
+
+  it("keeps the session root from relocatedCwd when later records cd elsewhere", async () => {
+    writeTranscript(h.roots, SLUG, SID, [
+      {
+        type: "user",
+        sessionId: SID,
+        cwd: "C:\\work\\demo\\node_modules\\onnx",
+        timestamp: "2026-11-07T07:51:47.139Z",
+        message: { content: "nézd meg ezt a függőséget" },
+      },
+      { type: "relocated", sessionId: SID, relocatedCwd: CWD },
+    ]);
+    await claudeCodeCollector.sync(h.ctx);
+    expect(session().cwd_raw).toBe(CWD);
+    expect(session().cwd_norm).toBe("c:/work/demo");
+  });
+
   it("takes the project from the cwd field, never the lossy folder slug", async () => {
     writeTranscript(h.roots, "C--Users-x-Documents-tervek-v-zlatok", SID, [
       {

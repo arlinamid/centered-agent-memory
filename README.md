@@ -4,7 +4,7 @@
 
 # centered-agent-memory
 
-[![version](https://img.shields.io/badge/cam-v0.10.7-8B7355?style=flat&labelColor=2a2622)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/cam-v0.10.8-8B7355?style=flat&labelColor=2a2622)](CHANGELOG.md)
 [![CI](https://github.com/arlinamid/centered-agent-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/arlinamid/centered-agent-memory/actions/workflows/ci.yml)
 [![node](https://img.shields.io/badge/node-%3E%3D24-8B7355?style=flat&labelColor=2a2622)](https://github.com/arlinamid/centered-agent-memory#install)
 
@@ -167,16 +167,18 @@ Past 24 hours (`staleAfterHours`) the line says `STALE, run: cam sync`, and the 
 
 | Tool | Source | Project key |
 |---|---|---|
-| Claude Code | `~/.claude/projects/<slug>/*.jsonl` + `<id>/subagents/*.jsonl` | `cwd` in the records |
-| Codex | `~/.codex/state_5.sqlite` + the rollout files | `threads.cwd` / `session_meta.cwd` |
+| Claude Code | `~/.claude/projects/<slug>/*.jsonl` (`CLAUDE_CONFIG_DIR` when set) + `<id>/subagents/*.jsonl` | `cwd` in the records |
+| Codex | `~/.codex` (`CODEX_HOME`): `state_5.sqlite` + rollouts; web threads in `sqlite/codex.db` | `threads.cwd` / `session_meta.cwd` |
 | Cursor | `<appdata>/Cursor/User/globalStorage/state.vscdb` | file paths in the conversation |
-| Cowork | `<appdata>/Claude/local-agent-mode-sessions/**` | `userSelectedFolders` |
-| Claude Desktop | `<appdata>/Claude/claude-code-sessions/**` | index + title |
+| Cowork | Claude Desktop data folder `local-agent-mode-sessions/**` | `userSelectedFolders` |
+| Claude Desktop | the same folder `claude-code-sessions/**` | index + title |
 | Cursor history | `<appdata>/Cursor/User/History/*/entries.json` | time-correlation input |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.json` | `.project_root` beside the chats |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` + `history.jsonl` + `brain/**/*.md` | `workspace_uris` |
 | Devin CLI | `<appdata>/devin/cli/sessions.db` | `sessions.working_directory` |
 | Devin desktop / Windsurf | `~/.codeium/windsurf/cascade/<uuid>.pb` (encrypted; body on `cam get`) | `workspace_uris` from the live language server |
+
+Since Claude Desktop 4.16 that data folder is `%LOCALAPPDATA%\Claude-Data\<package>` (and `%LOCALAPPDATA%\Claude-3p` for a third-party profile). The old `%APPDATA%\Claude` is only a leftover lock file once the app has moved; cam uses every folder that still holds sessions.
 
 Antigravity's conversation bodies (`conversations/*.pb`) are encrypted — measured at 7.998 bits of entropy per byte — so what is indexed is the summary, the typed prompts and the agent's plan documents. `cam get antigravity:<id>` asks the live language server for the body. Devin desktop / Windsurf Cascade is the same encrypted store without a summaries database: `cam sync` records the filename, and `cam get devin:<id>` fetches the text the same way.
 

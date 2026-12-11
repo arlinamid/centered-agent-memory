@@ -7,12 +7,14 @@ import { classifyFile, markRotated, recordFileSync } from "../index/watermarks.j
 import { emptyStat, type Collector, type CollectorCtx, type SyncStat } from "./types.js";
 
 /**
- * Claude Code transcripts: `~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`
- * plus subagent threads at `<sessionId>/subagents/*.jsonl`.
+ * Claude Code transcripts: `<claude-config>/projects/<cwd-slug>/<sessionId>.jsonl`
+ * plus subagent threads at `<sessionId>/subagents/*.jsonl`. Desktop's Code
+ * tab launches the same CLI (`entrypoint: "claude-desktop"`) and writes here;
+ * its own folder only keeps the index.
  *
  * The directory slug is lossy (accents are stripped: `vázlatok` becomes
- * `v-zlatok`), so the project always comes from the `cwd` field inside the
- * records, never from the folder name.
+ * `v-zlatok`), so the project comes from `relocatedCwd` when the transcript
+ * has one, otherwise from the first `cwd`, never from the folder name.
  */
 export const claudeCodeCollector: Collector = {
   tool: "claude_code",
@@ -100,6 +102,13 @@ function syncOne(ctx: CollectorCtx, t: Transcript, stat: SyncStat): void {
   }
 
   const meta = extractMeta(lines);
+  if (!meta.title && !t.parentExtId) {
+    const side = readCustomTitleSidecar(t.path);
+    if (side) {
+      meta.title = side;
+      meta.titleOrigin = "custom-title";
+    }
+  }
   // A subagent transcript carries its PARENT's sessionId in every record, so
   // trusting that field would merge the subagent into the parent session. The
   // filename is the only identifier that is actually its own.
@@ -136,6 +145,22 @@ function syncOne(ctx: CollectorCtx, t: Transcript, stat: SyncStat): void {
   stat.sessions++;
 }
 
+/**
+ * Claude Code 2.1 keeps the user-set title beside the transcript, at
+ * `<sessionId>/custom-title.json`, as well as in a `custom-title` record.
+ * Desktop's Code tab writes that sidecar. A missing file is not an error.
+ */
+function readCustomTitleSidecar(transcriptPath: string): string | null {
+  const id = path.basename(transcriptPath, ".jsonl");
+  const file = path.join(path.dirname(transcriptPath), id, "custom-title.json");
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { customTitle?: unknown; title?: unknown };
+    return usableTitle(parsed.customTitle ?? parsed.title);
+  } catch {
+    return null;
+  }
+}
+
 interface Meta {
   sessionId: string | null;
   cwd: string | null;
@@ -151,7 +176,10 @@ function extractMeta(lines: ReadonlyArray<JsonlLine>): Meta {
     const rec = l.json as Record<string, unknown> | null;
     if (!rec) continue;
     if (typeof rec.sessionId === "string" && !meta.sessionId) meta.sessionId = rec.sessionId;
-    if (typeof rec.cwd === "string" && !meta.cwd) meta.cwd = rec.cwd;
+    // `relocatedCwd` is the session root. A record's own `cwd` follows the
+    // shell into subfolders and must not replace it.
+    if (rec.type === "relocated" && typeof rec.relocatedCwd === "string") meta.cwd = rec.relocatedCwd;
+    else if (typeof rec.cwd === "string" && !meta.cwd) meta.cwd = rec.cwd;
 
     const ts = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : Number.NaN;
     if (Number.isFinite(ts)) {
@@ -160,8 +188,9 @@ function extractMeta(lines: ReadonlyArray<JsonlLine>): Meta {
     }
 
     // A user-set title outranks a generated one, and later wins over earlier.
+    // Claude Code 2.1 writes it in `customTitle`; older transcripts use `title`.
     if (rec.type === "ai-title" || rec.type === "custom-title") {
-      const title = usableTitle(rec.title ?? rec.value ?? rec.content);
+      const title = usableTitle(rec.customTitle ?? rec.title ?? rec.value ?? rec.content);
       if (title && (rec.type === "custom-title" || meta.titleOrigin !== "custom-title")) {
         meta.title = title;
         meta.titleOrigin = rec.type;

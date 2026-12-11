@@ -130,11 +130,105 @@ describe("cowork collector", () => {
     expect(await coworkCollector.sync(h.ctx)).toMatchObject({ sessions: 0, turns: 0 });
   });
 
+  it("reads Cowork sessions from a Desktop data folder that moved", async () => {
+    const moved = path.join(h.dir, "Claude-Data", "claude_pkg");
+    h.roots.claudeDesktopData = [moved];
+    const dir = path.join(moved, "local-agent-mode-sessions", ACCT, ORG);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "local_moved-session.json"),
+      JSON.stringify({
+        sessionId: "local_moved-session",
+        cwd: "/sessions/moved-session",
+        userSelectedFolders: ["C:\\work\\demo"],
+        initialMessage: "az új adatmappából",
+        createdAt: 1_776_268_565_664,
+        lastActivityAt: 1_776_270_000_000,
+      }),
+      "utf8",
+    );
+    const stat = await coworkCollector.sync(h.ctx);
+    expect(stat.skipped).toBe(1);
+    const row = h.hub.prepare("select title from sessions where tool = 'cowork' and ext_id = ?").get("local_moved-session") as {
+      title: string;
+    };
+    expect(row.title).toBe("az új adatmappából");
+  });
+
+  it("reads the persistent agent session from the agent subfolder", async () => {
+    const sid = `local_ditto_${ORG}`;
+    const cli = "461908ce-32ec-434d-a2c7-1e29a3217f1d";
+    const dir = path.join(h.roots.coworkSessions, ACCT, ORG, "agent");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, `${sid}.json`),
+      JSON.stringify({
+        sessionId: sid,
+        cliSessionId: cli,
+        cwd: "/sessions/wizardly-fervent-feynman",
+        userSelectedFolders: ["C:\\work\\demo"],
+        initialMessage: "ügynök indul",
+        sessionType: "agent",
+        createdAt: 1_776_187_919_487,
+        lastActivityAt: 1_790_721_384_508,
+      }),
+      "utf8",
+    );
+    writeMain(path.join(dir, sid), cli, "ügynök kérdés", "2026-09-30T10:00:00.000Z");
+    fs.mkdirSync(path.join(dir, sid, "outputs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, sid, "outputs", "jegyzet.md"), "# ügynök kimenet", "utf8");
+
+    const stat = await coworkCollector.sync(h.ctx);
+    expect(stat).toMatchObject({ sessions: 1, turns: 2, errors: 0 });
+    expect(sessions().map((s) => s.ext_id)).toEqual([sid]);
+
+    await artifactsCollector.sync(h.ctx);
+    const out = h.hub.prepare("select session_id from artifacts where kind = 'cowork_output'").get() as
+      | { session_id: number | null }
+      | undefined;
+    expect(out?.session_id).not.toBeNull();
+  });
+
+  it("keeps several main transcripts of one sandbox apart", async () => {
+    writeCowork({});
+    const sandbox = path.join(h.roots.coworkSessions, ACCT, ORG, SID);
+    const older = "00211b78-9281-4111-a97b-057797774380";
+    writeMain(sandbox, older, "korábbi beszélgetés", "2026-04-14T09:00:00.000Z");
+
+    const stat = await coworkCollector.sync(h.ctx);
+    expect(stat).toMatchObject({ sessions: 2, turns: 4, errors: 0 });
+
+    const rows = sessions();
+    // The transcript the meta names keeps the session id; the other is its own session.
+    expect(rows.map((s) => s.ext_id).sort()).toEqual([SID, `${SID}:${older}`].sort());
+    expect(rows.every((s) => s.turn_count === 2)).toBe(true);
+    const texts = h.hub
+      .prepare("select inline_text, loc_path from turns t join sessions s on s.id = t.session_id where s.ext_id = ? order by seq")
+      .all(SID) as Array<{ loc_path: string | null }>;
+    expect(texts.every((t) => t.loc_path?.endsWith(`${CLI}.jsonl`))).toBe(true);
+  });
+
   it("does nothing when Cowork is not installed", async () => {
     fs.rmSync(h.roots.coworkSessions, { recursive: true, force: true });
     expect(await coworkCollector.sync(h.ctx)).toMatchObject({ sessions: 0, turns: 0, errors: 0 });
   });
 });
+
+/** One user/assistant exchange as a main transcript inside a sandbox folder. */
+function writeMain(sandbox: string, cli: string, question: string, ts: string): void {
+  const tdir = path.join(sandbox, ".claude", "projects", "-sessions-happy-great-cray");
+  fs.mkdirSync(tdir, { recursive: true });
+  fs.writeFileSync(
+    path.join(tdir, `${cli}.jsonl`),
+    [
+      { type: "user", sessionId: cli, cwd: "/sessions/happy-great-cray", timestamp: ts, message: { content: question } },
+      { type: "assistant", sessionId: cli, timestamp: ts, message: { content: [{ type: "text", text: "válasz" }] } },
+    ]
+      .map(jline)
+      .join(""),
+    "utf8",
+  );
+}
 
 describe("claude desktop collector", () => {
   function writeDesktop(cliSessionId: string, title: string): void {
@@ -198,6 +292,30 @@ describe("claude desktop collector", () => {
     expect(s.tool).toBe("claude_desktop");
     expect(s.turn_count).toBe(0);
     expect(s.cwd_norm).toBe("c:/work/demo");
+  });
+
+  it("reads the Code-tab index from a Desktop data folder that moved", async () => {
+    const moved = path.join(h.dir, "Claude-Data", "claude_pkg");
+    h.roots.claudeDesktopData = [moved];
+    const dir = path.join(moved, "claude-code-sessions", ACCT, ORG);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "local_moved-code.json"),
+      JSON.stringify({
+        sessionId: "local_moved-code",
+        cwd: "C:\\work\\demo",
+        title: "Átkerült Code-fül",
+        createdAt: 1_773_407_611_217,
+        lastActivityAt: 1_773_413_456_194,
+      }),
+      "utf8",
+    );
+    const stat = await claudeDesktopCollector.sync(h.ctx);
+    expect(stat.sessions).toBe(1);
+    const row = h.hub.prepare("select title from sessions where tool = 'claude_desktop' and ext_id = ?").get("local_moved-code") as {
+      title: string;
+    };
+    expect(row.title).toBe("Átkerült Code-fül");
   });
 
   it("does nothing when Claude Desktop is not installed", async () => {

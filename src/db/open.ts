@@ -120,6 +120,50 @@ export function openSourceReadonly(filePath: string): Db {
 }
 
 /**
+ * Failures that mean "this process may not open the file here", as opposed to
+ * a damaged file. A source store that exists but cannot be opened for reading
+ * is almost always this: another user's ACL, or an agent's sandbox. Corruption
+ * codes (NOTADB, CORRUPT) are deliberately absent: those are the file's fault.
+ */
+const ACCESS_CODES = /^(SQLITE_(CANTOPEN|PERM|AUTH|READONLY|BUSY|LOCKED)\w*|EACCES|EPERM)$/;
+
+export function isAccessFailure(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && ACCESS_CODES.test(code);
+}
+
+/**
+ * Codex marks the commands it runs in its sandbox; Codex Dot runs them in a
+ * stricter one that is not always marked. Only the marked case is certain.
+ */
+export function sandboxMarker(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const name of ["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"]) {
+    const v = env[name]?.trim();
+    if (v) return `${name}=${v}`;
+  }
+  return null;
+}
+
+/**
+ * The message for a source store that would not open. SQLite's own text for
+ * the commonest case is "unable to open database file", which says nothing
+ * about why; an agent's sandbox is the usual reason, and the remedy is to run
+ * the sync where the store is readable — which the scheduled sync already is.
+ */
+export function describeSourceOpenError(err: unknown, env: NodeJS.ProcessEnv = process.env): string {
+  const e = err as { code?: unknown; message?: unknown } | null;
+  const message = typeof e?.message === "string" ? e.message : String(err);
+  const code = typeof e?.code === "string" ? e.code : null;
+  const base = code && !message.includes(code) ? `${message} (${code})` : message;
+  if (!isAccessFailure(err)) return base;
+  const marker = sandboxMarker(env);
+  const where = marker
+    ? `cam is running inside a Codex sandbox (${marker}), which cannot read this store`
+    : "cam cannot read this store from here. If it runs inside an agent's sandbox (a Codex command, Codex Dot), that is why";
+  return `${base} — ${where}. Run cam sync outside the sandbox; the scheduled sync does.`;
+}
+
+/**
  * The index was written by a newer version than the one running.
  *
  * Migrations only ever go forward: they add columns, and nothing knows how to

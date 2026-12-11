@@ -81,7 +81,7 @@ import {
 } from "./docs/files.js";
 import * as log from "./log.js";
 import { backup, defaultBackupPath } from "./ops/backup.js";
-import { describeFreshness, freshness } from "./ops/freshness.js";
+import { RunNotes, describeFreshness, freshness } from "./ops/freshness.js";
 import { ForgetTargetError, forget, prune, vacuum } from "./ops/prune.js";
 import { consolidate, DEFAULT_BUDGET_CHARS } from "./memory/consolidate.js";
 import { getFact, listFacts, listTopics, memoryStatus } from "./memory/facts.js";
@@ -159,14 +159,19 @@ function cfg(): HubConfig {
   return loadConfig(cliOverrides, log.warn);
 }
 
-function ctxFor(hub: Db, repair = false): CollectorCtx {
+function ctxFor(hub: Db, repair = false, notes?: RunNotes): CollectorCtx {
   const cfg = loadConfig(cliOverrides, log.warn);
   return {
     hub,
     roots: cfg.roots,
     openSource: openSourceReadonly,
     now: () => Date.now(),
-    log: log.warn,
+    log: notes
+      ? (msg) => {
+          notes.add(msg);
+          log.warn(msg);
+        }
+      : log.warn,
     repair,
     maxInlineBytes: cfg.maxInlineBytes,
   };
@@ -298,6 +303,7 @@ async function cmdSync(a: ParsedArgs): Promise<number> {
     let turns = 0;
     let sessions = 0;
     let errors = 0;
+    const notes = new RunNotes();
 
     try {
       for (const c of COLLECTORS) {
@@ -307,9 +313,10 @@ async function cmdSync(a: ParsedArgs): Promise<number> {
         // cannot be allowed to block Codex.
         let stat;
         try {
-          stat = await c.sync(ctxFor(db, repair));
+          stat = await c.sync(ctxFor(db, repair, notes));
         } catch (err) {
           errors++;
+          notes.add(`${c.name ?? c.tool}: ${(err as Error).message}`);
           log.fail(`${(c.name ?? c.tool).padEnd(15)} ERROR: ${(err as Error).message}`);
           continue;
         }
@@ -342,8 +349,8 @@ async function cmdSync(a: ParsedArgs): Promise<number> {
       );
 
       db.prepare(
-        "update sync_runs set ended_ms = ?, sessions_seen = ?, turns_added = ?, errors = ? where id = ?",
-      ).run(Date.now(), sessions, turns, errors, runId);
+        "update sync_runs set ended_ms = ?, sessions_seen = ?, turns_added = ?, errors = ?, note = ? where id = ?",
+      ).run(Date.now(), sessions, turns, errors, notes.text(), runId);
 
       log.status(`\nlearned workspace root(s): ${roots.length}`);
       log.status(

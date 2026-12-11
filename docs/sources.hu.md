@@ -6,9 +6,12 @@ buktatókat, amelyek ránézésre nem látszanak, és amelyekre mind van regress
 ## Claude Code
 
 ```
-~/.claude/projects/<cwd-slug>/<sessionId>.jsonl
-~/.claude/projects/<cwd-slug>/<sessionId>/subagents/<agentId>.jsonl
+<claude-config>/projects/<cwd-slug>/<sessionId>.jsonl
+<claude-config>/projects/<cwd-slug>/<sessionId>/subagents/<agentId>.jsonl
 ```
+
+A `<claude-config>` a `CLAUDE_CONFIG_DIR`, ha az be van állítva, különben a
+`~/.claude`. A Desktop Code füle a `cliSessionId`-vel ezekre a fájlokra mutat.
 
 JSONL, soronként egy rekord. A referenciagépen **13-féle** `type` fordul elő; ebből csak a `user` és az
 `assistant` beszélgetés.
@@ -20,17 +23,33 @@ JSONL, soronként egy rekord. A referenciagépen **13-féle** `type` fordul elő
 - **A `queue-operation` rekord a prompt szövegét tartalmazza,** mielőtt `user` rekord lenne belőle.
   Mindkettő indexelése duplázna.
 - **Cím:** `ai-title` (generált) és `custom-title` (kézi). A kézi erősebb, a későbbi felülírja a korábbit.
-  Régebbi átiratokban egyik sincs — azok címét a Desktop-index adja.
+  A Claude Code 2.1, amelyet a Desktop Code füle indít, a kézi címet a `customTitle` mezőbe és a
+  `<sessionId>/custom-title.json` fájlba írja. A régebbi átiratok a `title` mezőt használják. Amelyikben
+  egyik sincs, annak a címét a Desktop-index adja.
+- **Session-gyökér:** a `relocated` rekord `relocatedCwd` mezője az a könyvtár, amelyben a session
+  megnyílt. A későbbi rekordok `cwd`-je a shell-lel együtt almappákba megy, ezért ha van
+  `relocatedCwd`, a projekt abból jön. A Desktop Code füle ugyanezeken a rekordokon az `entrypoint`
+  mezőt `claude-desktop`-ra állítja; a bájtok ebben a fájlban maradnak.
 - **A mappanév-slug lossy**: `Documents/tervek/vázlatok` → `…-tervek-v-zlatok`. A projekt ezért
-  mindig a rekordbeli `cwd`-ből jön, soha a mappanévből.
+  mindig a `relocatedCwd`-ből vagy az első rekordbeli `cwd`-ből jön, soha a mappanévből.
 - **Az alügynök-átirat minden rekordjában a SZÜLŐ `sessionId`-je áll.** Az azonosítója csak a fájlnév
   lehet, különben beleolvad a szülő sessionbe.
 
 ## Claude Desktop
 
 ```
-<appdata>/Claude/claude-code-sessions/<account>/<org>/local_*.json
+<claude-desktop-data>/claude-code-sessions/<account>/<org>/local_*.json
 ```
+
+A `<claude-desktop-data>` az a mappa, amelyben az app adatai tényleg vannak.
+A Claude Desktop 4.16 (2026-10) óta a csomagolt app ezt a
+`%LOCALAPPDATA%\Claude-Data\<csomagcsalád>` mappába helyezi (`claude_*` a
+claude.ai változat, `anthropicpbc.claude_*` a Store változat), és a
+`%APPDATA%\Claude` alatt csak egy lock fájlt hagy. A régebbi buildek továbbra
+is a roaming mappát használják, vagy a mögötte lévő
+`LocalCache\Roaming\Claude` útvonalat. A harmadik féltől származó
+következtetési profil a `%LOCALAPPDATA%\Claude-3p` (korábban
+`%APPDATA%\Claude-3p`). A cam mindet olvassa, amelyikben még van adat.
 
 Csak **index**, átirat nélkül: `title`, `cwd`, `model`, `completedTurns`, `createdAt`, `lastActivityAt`
 és egy `cliSessionId`, ami a Claude Code átiratra mutat.
@@ -45,11 +64,13 @@ Több fiók lehet, és az egyik „fiók" egy `skills-plugin` nevű álkönyvtá
 ## Cowork (Claude Desktop local agent mode)
 
 ```
-<appdata>/Claude/local-agent-mode-sessions/<account>/<org>/local_<sid>.json     meta
-<appdata>/Claude/local-agent-mode-sessions/<account>/<org>/local_<sid>/
-    .claude/projects/<vm-slug>/<cliSessionId>.jsonl                            átirat
-    outputs/                                                                   termékek
+<claude-desktop-data>/local-agent-mode-sessions/<account>/<org>/local_<sid>.json   meta
+<claude-desktop-data>/local-agent-mode-sessions/<account>/<org>/local_<sid>/
+    .claude/projects/<vm-slug>/<cliSessionId>.jsonl                              átirat
+    outputs/                                                                     termékek
 ```
+
+Az adatmappa ugyanaz, mint a Claude Desktopé, feljebb.
 
 Az átirat formátuma **azonos** a Claude Code-éval, ezért ugyanaz a parser olvassa.
 
@@ -58,22 +79,62 @@ Az átirat formátuma **azonos** a Claude Code-éval, ezért ugyanaz a parser ol
   mindegyik mappa bizonyítékként rögzül.
 - Az `outputs/` mappa kész termékeket tartalmaz (docx, pptx, kutatási jegyzet), amik sehol máshol nem
   léteznek.
-- A sandbox VM image-ében (`vm_bundles/claudevm.bundle/sessiondata.vhdx`) **nincs** használható adat: a
-  session-mappák léteznek, de kiürítve; a beszélgetés a hoston van.
+- A Cowork VM lemeze a
+  `<claude-desktop-data>/vm_bundles/claudevm.bundle/sessiondata.vhdx`: dinamikus
+  VHDX, a tartalma partíció nélküli ext4, kötetcímke `sessions`, mount
+  `/sessions`. A session munkaterülete van benne (a fájlok, amiket a session
+  írt). A 4.x-es VM-frissítés után újramérve: a beszélgetés jsonl-je nincs
+  sem ezen a lemezen, sem a `rootfs.vhdx`-ben. Az átirat a fenti host-tükrözésben
+  marad, ha az app kiírta, a Code fül átirata pedig a Claude Code profilban.
 
 ## Codex
 
 ```
-~/.codex/state_5.sqlite          threads, thread_spawn_edges
+~/.codex/state_5.sqlite                 threads, thread_spawn_edges
+~/.codex/session_index.jsonl            id, thread_name
 ~/.codex/sessions/ÉV/HÓ/NAP/rollout-*.jsonl
+~/.codex/sqlite/codex.db                local_thread_catalog  (és codex-dev.db)
 ```
 
-A `threads` tábla adja az indexet, a rollout fájl a szöveget.
+A `CODEX_HOME` az egész profilt átteszi. A futó folyamat környezete, ezért csak
+arra a profilra érvényes, amelyikben a cam fut.
+
+A `threads` tábla adja az indexet, a rollout fájl a szöveget. A ChatGPT
+asztali app (a folyamat `ChatGPT.exe`; a profilja a `web\Codex`, a Store
+csomagban vagy a `%APPDATA%\Codex` alatt) a csak webes szálakat a katalógus
+adatbázisokba írja. Ezek a sorok nincsenek a `state_5.sqlite`-ban, és nincs
+hozzájuk rollout a lemezen.
 
 - **A `created_at` és `updated_at` MÁSODPERCBEN van**, minden más forrás ezredmásodpercben.
   Konverzió nélkül minden Codex-session 1970-be esne.
 - **A `title` a sorok többségénél nem cím**, hanem beágyazott prompt (a referenciagépen 917-ből 739 hosszabb
   200 karakternél). Hosszkapu kell, és visszaesés az első user-üzenet első sorára.
+  **A `name` a cím, amit az app mutat**, és ugyanez a `session_index.jsonl`
+  `thread_name` mezője, ha az oszlop hiányzik. Ezek bármelyike lecseréli a
+  promptot, amit címként tároltunk.
+- **A csak webes szálak** a `sqlite/codex.db` és a `sqlite/codex-dev.db`
+  `local_thread_catalog` táblájának `source_kind = chatgpt` sorai. Az üzenetek
+  nincsenek a lemezen (a referenciagépen a `web\Codex\artifact-sessions` tároló
+  üres volt), ezért az index a címet és az időt őrzi. Ami már a `state_5`-ben
+  van, az a rollout úton marad. Ha mindkét katalógusfájlban megvan a sor, a
+  későbbi `source_updated_at` nyer.
+- **A Codex Dot beszélgetései egyáltalán nincsenek a lemezen.** A Dot, a
+  Codex asztali app (26.12) asszisztense, a szálait a ChatGPT szerverén
+  tartja (`codex://dots`, `/dots/<id>`). A referenciagépen egy Dot-használattal
+  töltött napon mérve: nincs rollout a `sessions/` alatt, nincs sor a
+  `threads` táblában, nincs sor a `local_thread_catalog`-ban (a katalógus
+  `chatgpt`, `vscode` és `cli` típust ismer), és a `logs_2.sqlite`-ban sincs
+  semmi. Az egyetlen nyom egy `dot-share-receipts` kulcs a
+  `.codex-global-state.sqlite`-ban. A cam a Dotot nem tudja indexelni, még
+  cím szerint sem.
+- **A Codex Dotból indított szinkron nem tudja olvasni a Codex tárolóit.** A
+  Dot szigorúbb sandboxban futtat parancsot, mint egy Codex-feladat, és onnan
+  a `state_5.sqlite`, a `codex.db` és a `codex-dev.db` létezik, de nem nyílik
+  meg (`SQLITE_CANTOPEN`). Ugyanez a parancs sandbox nélkül, és a sima
+  `codex sandbox` alatt is olvassa őket. A cam ezt a hibaüzenetben kimondja,
+  és az üzenetet most már elmenti a `sync_runs.note` mezőbe, ahonnan a
+  `cam doctor` megmutatja. A Codexet az ütemezett szinkron indexeli, ami
+  sandbox nélkül fut.
 - **A `session_meta.payload.id` a szál azonosítója; a `session_id` alügynöknél a SZÜLŐÉ.** Rossz
   mezőre join-olva minden alügynök a szülőhöz kerül.
 - A `cwd` a `threads` táblában `\\?\` prefixszel jön, a `session_meta`-ban anélkül.

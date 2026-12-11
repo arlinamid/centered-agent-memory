@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import path from "node:path";
+import { describeSourceOpenError } from "../db/open.js";
 import { normalizePath } from "../paths.js";
 import { readJsonlFrom, type JsonlLine } from "../index/jsonl.js";
 import { addTurns, clearSession, upsertSession, usableTitle, type TurnInput } from "../index/indexer.js";
-import { classifyFile, markRotated, recordFileSync } from "../index/watermarks.js";
+import { classifyFile, ensureSource, markRotated, recordFileSync } from "../index/watermarks.js";
 import { emptyStat, type Collector, type CollectorCtx, type SyncStat } from "./types.js";
 
 /**
@@ -10,45 +12,56 @@ import { emptyStat, type Collector, type CollectorCtx, type SyncStat } from "./t
  * with the transcripts in the rollout files it points at. The index gives us
  * titles, parent/child links and cheap change detection; the rollouts give the
  * text.
+ *
+ * The ChatGPT desktop app (the profile under `web/Codex`) also records
+ * web-only threads in `~/.codex/sqlite/codex.db` and `codex-dev.db`
+ * (`local_thread_catalog`, `source_kind = chatgpt`). Those have a title and a
+ * time and no rollout, so they never appear in `threads`.
  */
 export const codexCollector: Collector = {
   tool: "codex",
 
   async sync(ctx: CollectorCtx): Promise<SyncStat> {
     const stat = emptyStat();
+    const seen = new Set<string>();
     if (!fs.existsSync(ctx.roots.codexStateDb)) {
       // The store name carries a version number. When Codex moves to
       // state_6.sqlite this collector would otherwise report zero sessions and
-      // look perfectly healthy.
+      // look perfectly healthy. Web-only threads can still be in the catalog.
       if (fs.existsSync(ctx.roots.codexHome)) {
         ctx.log(`codex: ${ctx.roots.codexStateDb} not found — new Codex version with a different store name?`);
       }
-      return stat;
-    }
+    } else {
+      let state;
+      try {
+        state = ctx.openSource(ctx.roots.codexStateDb);
+      } catch (err) {
+        stat.errors++;
+        ctx.log(`codex: ${path.basename(ctx.roots.codexStateDb)}: ${describeSourceOpenError(err)}`);
+        state = undefined;
+      }
 
-    let state;
-    try {
-      state = ctx.openSource(ctx.roots.codexStateDb);
-    } catch (err) {
-      stat.errors++;
-      ctx.log(`codex: state_5.sqlite: ${(err as Error).message}`);
-      return stat;
-    }
-
-    try {
-      const threads = readThreads(state);
-      const parents = readSpawnEdges(state);
-      for (const t of threads) {
+      if (state) {
         try {
-          syncThread(ctx, t, parents.get(t.id) ?? t.parentId, stat);
-        } catch (err) {
-          stat.errors++;
-          ctx.log(`codex: ${t.id}: ${(err as Error).message}`);
+          const threads = readThreads(state);
+          applySessionIndex(threads, sessionIndexPath(ctx));
+          const parents = readSpawnEdges(state);
+          for (const t of threads) {
+            seen.add(t.id);
+            try {
+              syncThread(ctx, t, parents.get(t.id) ?? t.parentId, stat);
+            } catch (err) {
+              stat.errors++;
+              ctx.log(`codex: ${t.id}: ${(err as Error).message}`);
+            }
+          }
+        } finally {
+          state.close();
         }
       }
-    } finally {
-      state.close();
     }
+
+    syncWebCatalog(ctx, seen, stat);
     return stat;
   },
 };
@@ -58,12 +71,24 @@ interface ThreadRow {
   rolloutPath: string | null;
   cwd: string | null;
   title: string | null;
+  titleOrigin: "thread_name" | "thread_title" | null;
   source: string;
   parentId: string | null;
   agentRole: string | null;
   agentNickname: string | null;
   createdMs: number | null;
   updatedMs: number | null;
+}
+
+type SourceDb = { prepare: (sql: string) => { all: () => unknown[] } };
+
+function columnNames(state: SourceDb, table: string): Set<string> {
+  const rows = state.prepare(`pragma table_info(${table})`).all() as Array<{ name?: unknown }>;
+  const names = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.name === "string") names.add(row.name);
+  }
+  return names;
 }
 
 /** Codex stores epoch SECONDS here; everything else in the hub is milliseconds. */
@@ -73,9 +98,11 @@ function secondsToMs(v: unknown): number | null {
   return v > 1e11 ? Math.round(v) : Math.round(v * 1000);
 }
 
-function readThreads(state: { prepare: (sql: string) => { all: () => unknown[] } }): ThreadRow[] {
+function readThreads(state: SourceDb): ThreadRow[] {
+  const cols = columnNames(state, "threads");
+  const nameSql = cols.has("name") ? "name" : "null as name";
   const rows = state
-    .prepare("select id, rollout_path, created_at, updated_at, source, cwd, title from threads")
+    .prepare(`select id, rollout_path, created_at, updated_at, source, cwd, title, ${nameSql} from threads`)
     .all() as Array<{
     id: string;
     rollout_path: string | null;
@@ -84,16 +111,20 @@ function readThreads(state: { prepare: (sql: string) => { all: () => unknown[] }
     source: string | null;
     cwd: string | null;
     title: string | null;
+    name: string | null;
   }>;
 
   return rows.map((r) => {
     const parsed = parseSource(r.source);
+    // `title` is a prompt on most rows. `name` is the title the app shows.
+    const named = usableTitle(r.name);
+    const titled = usableTitle(r.title);
     return {
       id: r.id,
       rolloutPath: r.rollout_path,
       cwd: r.cwd,
-      // 739 of 917 rows on the reference machine hold an entire prompt here.
-      title: usableTitle(r.title),
+      title: named ?? titled,
+      titleOrigin: named ? "thread_name" : titled ? "thread_title" : null,
       source: parsed.kind,
       parentId: parsed.parentId,
       agentRole: parsed.role,
@@ -102,6 +133,39 @@ function readThreads(state: { prepare: (sql: string) => { all: () => unknown[] }
       updatedMs: secondsToMs(r.updated_at),
     };
   });
+}
+
+/** `session_index.jsonl` carries the same short name when `threads.name` is absent. */
+function sessionIndexPath(ctx: CollectorCtx): string {
+  return path.join(path.dirname(ctx.roots.codexStateDb), "session_index.jsonl");
+}
+
+function applySessionIndex(threads: ThreadRow[], file: string): void {
+  if (!fs.existsSync(file)) return;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  const names = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    if (line.trim().length === 0) continue;
+    try {
+      const rec = JSON.parse(line) as { id?: unknown; thread_name?: unknown };
+      const title = usableTitle(rec.thread_name);
+      if (typeof rec.id === "string" && title) names.set(rec.id, title);
+    } catch {
+      /* a torn last line while the app is writing */
+    }
+  }
+  for (const t of threads) {
+    if (t.title) continue;
+    const title = names.get(t.id);
+    if (!title) continue;
+    t.title = title;
+    t.titleOrigin = "thread_name";
+  }
 }
 
 interface ParsedSource {
@@ -141,7 +205,7 @@ export function parseSource(raw: string | null): ParsedSource {
   }
 }
 
-function readSpawnEdges(state: { prepare: (sql: string) => { all: () => unknown[] } }): Map<string, string> {
+function readSpawnEdges(state: SourceDb): Map<string, string> {
   const out = new Map<string, string>();
   try {
     const rows = state.prepare("select parent_thread_id, child_thread_id from thread_spawn_edges").all() as Array<{
@@ -162,18 +226,19 @@ function syncThread(ctx: CollectorCtx, t: ThreadRow, parentId: string | null, st
   }
 
   const verdict = classifyFile(ctx.hub, "codex", t.rolloutPath, { repair: ctx.repair });
+  if (verdict.action === "skip") {
+    preferThreadName(ctx, t);
+    stat.skipped++;
+    return;
+  }
   if (verdict.action === "missing") {
     // Codex may prune a rollout while keeping the index row; record the thread
     // so the timeline still shows it, then move on.
     upsertSession(ctx.hub, sessionInputFor(t, parentId, verdict.row.id, null));
+    preferThreadName(ctx, t);
     stat.skipped++;
     return;
   }
-  if (verdict.action === "skip") {
-    stat.skipped++;
-    return;
-  }
-
   const from = verdict.action === "append" ? verdict.from : 0;
   const read = readJsonlFrom(t.rolloutPath, from);
   if (read.rotated) {
@@ -185,6 +250,7 @@ function syncThread(ctx: CollectorCtx, t: ThreadRow, parentId: string | null, st
   const meta = extractMeta(lines);
 
   const sessionId = upsertSession(ctx.hub, sessionInputFor(t, parentId, verdict.row.id, meta));
+  preferThreadName(ctx, t);
   if (verdict.action === "full" && verdict.reason !== "new") clearSession(ctx.hub, sessionId);
 
   const baseSeq =
@@ -227,7 +293,7 @@ function sessionInputFor(t: ThreadRow, parentId: string | null, sourceId: number
     agentRole: t.agentRole,
     agentNickname: t.agentNickname,
     title: t.title,
-    titleOrigin: t.title ? "thread_title" : null,
+    titleOrigin: t.title ? t.titleOrigin : null,
     cwdRaw,
     cwdNorm: cwdRaw ? normalizePath(cwdRaw) : null,
     startedMs: t.createdMs ?? meta?.startedMs ?? null,
@@ -364,4 +430,139 @@ function buildTurns(filePath: string, lines: ReadonlyArray<JsonlLine>, baseSeq: 
   }
 
   return out;
+}
+
+/**
+ * A short name learned later replaces a prompt that was stored as the title.
+ * The name the app shows wins over `threads.title` and over the first user line.
+ */
+function preferThreadName(ctx: CollectorCtx, t: ThreadRow): void {
+  if (!t.title || t.titleOrigin !== "thread_name") return;
+  ctx.hub
+    .prepare(
+      `update sessions set title = ?, title_origin = 'thread_name'
+       where tool = 'codex' and ext_id = ?
+         and ifnull(title_origin, '') in ('', 'thread_title', 'first_user_msg')`,
+    )
+    .run(t.title, t.id);
+}
+
+const CATALOG_FILES = ["codex.db", "codex-dev.db"] as const;
+
+function catalogFiles(ctx: CollectorCtx): string[] {
+  const dirs = [path.join(path.dirname(ctx.roots.codexStateDb), "sqlite"), path.join(ctx.roots.codexHome, "sqlite")];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of dirs) {
+    for (const name of CATALOG_FILES) {
+      const file = path.join(dir, name);
+      const key = process.platform === "win32" || process.platform === "darwin" ? file.toLowerCase() : file;
+      if (seen.has(key) || !fs.existsSync(file)) continue;
+      seen.add(key);
+      out.push(file);
+    }
+  }
+  return out;
+}
+
+interface CatalogRow {
+  id: string;
+  title: string | null;
+  cwd: string | null;
+  createdMs: number | null;
+  updatedMs: number | null;
+}
+
+/**
+ * Web-only ChatGPT threads. The desktop app catalogs them locally; the
+ * messages stay on the web, so the index keeps the title and the time.
+ * A thread already present in `state_5` is left to the rollout path.
+ */
+function syncWebCatalog(ctx: CollectorCtx, localIds: ReadonlySet<string>, stat: SyncStat): void {
+  const best = new Map<string, { row: CatalogRow; file: string }>();
+  for (const file of catalogFiles(ctx)) {
+    let db;
+    try {
+      db = ctx.openSource(file);
+    } catch (err) {
+      stat.errors++;
+      ctx.log(`codex: ${path.basename(file)}: ${describeSourceOpenError(err)}`);
+      continue;
+    }
+    try {
+      for (const row of readChatgptCatalog(db)) {
+        if (localIds.has(row.id)) continue;
+        const prev = best.get(row.id);
+        if (!prev || (row.updatedMs ?? 0) >= (prev.row.updatedMs ?? 0)) best.set(row.id, { row, file });
+      }
+    } catch (err) {
+      if (!String((err as Error).message).includes("no such table")) {
+        stat.errors++;
+        ctx.log(`codex: ${path.basename(file)}: ${(err as Error).message}`);
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  for (const { row, file } of best.values()) {
+    try {
+      syncCatalogRow(ctx, row, file, stat);
+    } catch (err) {
+      stat.errors++;
+      ctx.log(`codex: ${row.id}: ${(err as Error).message}`);
+    }
+  }
+}
+
+function readChatgptCatalog(db: SourceDb): CatalogRow[] {
+  const rows = db
+    .prepare(
+      `select thread_id, display_title, source_created_at, source_updated_at, cwd
+       from local_thread_catalog
+       where lower(source_kind) = 'chatgpt'`,
+    )
+    .all() as Array<{
+    thread_id: string;
+    display_title: string | null;
+    source_created_at: number | null;
+    source_updated_at: number | null;
+    cwd: string | null;
+  }>;
+  return rows.map((r) => ({
+    id: r.thread_id,
+    title: usableTitle(r.display_title),
+    cwd: r.cwd,
+    createdMs: secondsToMs(r.source_created_at),
+    updatedMs: secondsToMs(r.source_updated_at),
+  }));
+}
+
+function syncCatalogRow(ctx: CollectorCtx, row: CatalogRow, file: string, stat: SyncStat): void {
+  const source = ensureSource(ctx.hub, "codex", "sqlite", file);
+  const existing = ctx.hub.prepare("select id from sessions where tool = 'codex' and ext_id = ?").get(row.id) as
+    | { id: number }
+    | undefined;
+  upsertSession(ctx.hub, {
+    tool: "codex",
+    extId: row.id,
+    sourceId: source.id,
+    role: "main",
+    title: row.title,
+    titleOrigin: row.title ? "chatgpt_catalog" : null,
+    cwdRaw: row.cwd,
+    cwdNorm: row.cwd ? normalizePath(row.cwd) : null,
+    startedMs: row.createdMs,
+    endedMs: row.updatedMs,
+  });
+  if (row.title) {
+    ctx.hub
+      .prepare(
+        `update sessions set title = ?, title_origin = 'chatgpt_catalog'
+         where tool = 'codex' and ext_id = ? and ifnull(title_origin, '') in ('', 'chatgpt_catalog')`,
+      )
+      .run(row.title, row.id);
+  }
+  if (existing) stat.skipped++;
+  else stat.sessions++;
 }

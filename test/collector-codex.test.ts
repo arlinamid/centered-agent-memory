@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { codexCollector, parseSource, titleFromText } from "../src/collectors/codex.js";
 import { Hydrator } from "../src/index/hydrate.js";
 import { makeHarness, type Harness } from "./helpers/fixtures.js";
-import { writeCodexState, writeRollout } from "./helpers/codex-fixture.js";
+import { writeChatgptCatalog, writeCodexState, writeRollout } from "./helpers/codex-fixture.js";
 
 let h: Harness;
 let rollDir: string;
@@ -18,6 +18,7 @@ afterEach(() => h.cleanup());
 const CWD = "\\\\?\\C:\\code\\demo";
 const MAIN = "019d4cd9-275c-7251-a831-ed4719505b07";
 const SUB = "01a04bea-1111-2222-3333-444444444444";
+const WEB = "6ae79fc9-8a58-83ed-8239-3614ff9f0cbf";
 
 const sessions = () =>
   h.hub.prepare("select * from sessions order by ext_id").all() as Array<{
@@ -202,6 +203,83 @@ describe("codex collector", () => {
     });
   });
 
+  it("prefers the short name over a prompt stored in title", async () => {
+    const prompt = "Read every file listed.\n".repeat(20);
+    const roll = writeRollout(rollDir, "rollout-name.jsonl", {
+      id: MAIN,
+      cwd: "C:\\code\\demo",
+      turns: [{ role: "user", text: "Generálj témákat a fejezethez." }],
+    });
+    writeCodexState(h.roots, [{ id: MAIN, cwd: CWD, title: prompt, rolloutPath: roll }]);
+    await codexCollector.sync(h.ctx);
+    expect(sessions()[0]!.title_origin).toBe("first_user_msg");
+
+    writeCodexState(h.roots, [{ id: MAIN, cwd: CWD, title: prompt, name: "Fejezetek", rolloutPath: roll }]);
+    const again = await codexCollector.sync(h.ctx);
+    expect(again.turns).toBe(0);
+    expect(sessions()[0]).toMatchObject({ title: "Fejezetek", title_origin: "thread_name" });
+  });
+
+  it("reads the short name from session_index.jsonl when the name column is absent", async () => {
+    const prompt = "x".repeat(240);
+    const roll = writeRollout(rollDir, "rollout-index.jsonl", {
+      id: MAIN,
+      cwd: "C:\\code\\demo",
+      turns: [{ role: "user", text: "első sor, ami nem a cím" }],
+    });
+    writeCodexState(h.roots, [{ id: MAIN, cwd: CWD, title: prompt, rolloutPath: roll }]);
+    fs.writeFileSync(
+      path.join(path.dirname(h.roots.codexStateDb), "session_index.jsonl"),
+      JSON.stringify({ id: MAIN, thread_name: "Indexből jövő cím", updated_at: "2026-11-08T06:57:25.706Z" }) + "\n",
+      "utf8",
+    );
+
+    await codexCollector.sync(h.ctx);
+    expect(sessions()[0]).toMatchObject({ title: "Indexből jövő cím", title_origin: "thread_name" });
+  });
+
+  it("indexes ChatGPT web threads from the desktop catalog and leaves local rows to the rollout", async () => {
+    const roll = writeRollout(rollDir, "rollout-local.jsonl", {
+      id: MAIN,
+      cwd: "C:\\code\\demo",
+      turns: [{ role: "user", text: "helyi szál" }],
+    });
+    writeCodexState(h.roots, [{ id: MAIN, cwd: CWD, title: "Helyi", rolloutPath: roll }]);
+    const sqliteDir = path.join(path.dirname(h.roots.codexStateDb), "sqlite");
+    writeChatgptCatalog(path.join(sqliteDir, "codex.db"), [
+      { id: WEB, title: "Webes beszélgetés", createdSec: 1_773_854_260, updatedSec: 1_773_860_000 },
+      { id: "11111111-2222-3333-4444-555555555555", title: "Ez vscode, nem web", sourceKind: "vscode" },
+    ]);
+    writeChatgptCatalog(path.join(sqliteDir, "codex-dev.db"), [
+      { id: WEB, title: "Régebbi webes cím", createdSec: 1_773_854_260, updatedSec: 1_773_850_000 },
+    ]);
+
+    const stat = await codexCollector.sync(h.ctx);
+    expect(stat).toMatchObject({ sessions: 2, turns: 1, errors: 0 });
+    const web = sessions().find((s) => s.ext_id === WEB)!;
+    expect(web).toMatchObject({
+      title: "Webes beszélgetés",
+      title_origin: "chatgpt_catalog",
+      turn_count: 0,
+      role: "main",
+      started_ms: 1_773_854_260_000,
+    });
+    expect(sessions().map((s) => s.ext_id).sort()).toEqual([MAIN, WEB].sort());
+
+    const again = await codexCollector.sync(h.ctx);
+    expect(again).toMatchObject({ sessions: 0, turns: 0 });
+    expect(sessions()).toHaveLength(2);
+  });
+
+  it("indexes a web thread when state_5.sqlite is not there yet", async () => {
+    writeChatgptCatalog(path.join(path.dirname(h.roots.codexStateDb), "sqlite", "codex.db"), [
+      { id: WEB, title: "Csak a katalógusban" },
+    ]);
+    const stat = await codexCollector.sync(h.ctx);
+    expect(stat.sessions).toBe(1);
+    expect(sessions()[0]).toMatchObject({ ext_id: WEB, title: "Csak a katalógusban", turn_count: 0 });
+  });
+
   it("rejects a prompt masquerading as a title and falls back to the first user line", async () => {
     const prompt = "## Context files (in this working directory)\n" + "Read every file listed.\n".repeat(40);
     const roll = writeRollout(rollDir, "rollout-longtitle.jsonl", {
@@ -351,5 +429,19 @@ describe("codex collector", () => {
   it("does nothing when Codex is not installed", async () => {
     const stat = await codexCollector.sync(h.ctx);
     expect(stat).toMatchObject({ sessions: 0, errors: 0 });
+  });
+
+  // A directory where the store should be: present, and refused by SQLite with
+  // the same CANTOPEN an agent's sandbox (Codex Dot) produces on the real file.
+  it("names a sandbox when a store is there but will not open", async () => {
+    fs.mkdirSync(h.roots.codexStateDb, { recursive: true });
+    fs.mkdirSync(path.join(path.dirname(h.roots.codexStateDb), "sqlite", "codex.db"), { recursive: true });
+    const stat = await codexCollector.sync({ ...h.ctx });
+    expect(stat.errors).toBe(2);
+    const state = h.logs.find((l) => l.startsWith("codex: state_5.sqlite:"));
+    expect(state).toMatch(/SQLITE_CANTOPEN/);
+    expect(state).toMatch(/sandbox/);
+    expect(state).toMatch(/Run cam sync outside the sandbox/);
+    expect(h.logs.some((l) => l.startsWith("codex: codex.db:") && l.includes("sandbox"))).toBe(true);
   });
 });

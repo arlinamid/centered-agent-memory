@@ -2,7 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { getMeta, initSchema, openHub, sqliteVersion, type Db } from "../src/db/open.js";
+import {
+  describeSourceOpenError,
+  getMeta,
+  initSchema,
+  isAccessFailure,
+  openHub,
+  sqliteVersion,
+  type Db,
+} from "../src/db/open.js";
 import { SCHEMA_VERSION, TOOL_IDS } from "../src/db/schema.js";
 
 let dir: string;
@@ -77,5 +85,32 @@ describe("hub database", () => {
     ).run(sid);
     db.prepare("delete from sessions where id = ?").run(sid);
     expect((db.prepare("select count(*) c from turns").get() as { c: number }).c).toBe(0);
+  });
+});
+
+describe("source open errors", () => {
+  const cantOpen = Object.assign(new Error("unable to open database file"), { code: "SQLITE_CANTOPEN" });
+
+  it("tells access failures from damaged files", () => {
+    expect(isAccessFailure(cantOpen)).toBe(true);
+    expect(isAccessFailure({ code: "SQLITE_READONLY_CANTINIT" })).toBe(true);
+    expect(isAccessFailure({ code: "EACCES" })).toBe(true);
+    expect(isAccessFailure({ code: "SQLITE_NOTADB" })).toBe(false);
+    expect(isAccessFailure(new Error("no code"))).toBe(false);
+  });
+
+  it("suggests a sandbox when nothing marks one, and is certain when Codex does", () => {
+    const unmarked = describeSourceOpenError(cantOpen, {});
+    expect(unmarked).toContain("unable to open database file (SQLITE_CANTOPEN)");
+    expect(unmarked).toContain("Codex Dot");
+    expect(unmarked).toContain("Run cam sync outside the sandbox");
+
+    const marked = describeSourceOpenError(cantOpen, { CODEX_SANDBOX: "windows" });
+    expect(marked).toContain("inside a Codex sandbox (CODEX_SANDBOX=windows)");
+  });
+
+  it("adds nothing to a damaged file's message", () => {
+    const err = Object.assign(new Error("file is not a database"), { code: "SQLITE_NOTADB" });
+    expect(describeSourceOpenError(err, {})).toBe("file is not a database (SQLITE_NOTADB)");
   });
 });

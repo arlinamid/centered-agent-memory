@@ -7,7 +7,14 @@ import { checkPortability, stampPlatform } from "../src/db/portability.js";
 import { openSourceReadonly } from "../src/db/open.js";
 import { consolidate } from "../src/memory/consolidate.js";
 import { backup, defaultBackupPath } from "../src/ops/backup.js";
-import { describeFreshness, formatFreshness, freshness, humanAge } from "../src/ops/freshness.js";
+import {
+  MAX_RUN_NOTES,
+  RunNotes,
+  describeFreshness,
+  formatFreshness,
+  freshness,
+  humanAge,
+} from "../src/ops/freshness.js";
 import { ForgetTargetError, forget, prune, vacuum } from "../src/ops/prune.js";
 import { recall } from "../src/query/recall.js";
 import { CASE_INSENSITIVE_FS } from "../src/paths.js";
@@ -112,6 +119,33 @@ describe("freshness", () => {
   it("carries the last run's errors, because a partial sync looks like a complete one", () => {
     recordRun(NOW - 60_000, 4);
     expect(formatFreshness(freshness(h.hub, NOW))).toContain("4 error");
+  });
+
+  it("shows what the last run said, and only the last run", () => {
+    const old = recordRun(NOW - 2 * 60_000, 1);
+    h.hub.prepare("update sync_runs set note = ? where id = ?").run("cursor: locked", old);
+    const last = recordRun(NOW - 60_000, 1);
+    h.hub.prepare("update sync_runs set note = ? where id = ?").run("codex: a\ncodex: b", last);
+
+    const f = freshness(h.hub, NOW);
+    expect(f.notes).toEqual(["codex: a", "codex: b"]);
+    const text = describeFreshness(f);
+    expect(text).toContain("the last sync said:");
+    expect(text).toContain("codex: b");
+    expect(text).not.toContain("cursor: locked");
+    // The one-line form rides on every MCP answer: the count, not the lines.
+    expect(formatFreshness(f)).not.toContain("codex: a");
+  });
+
+  it("leaves a clean run's note empty and bounds a noisy one", () => {
+    expect(new RunNotes().text()).toBeNull();
+    const notes = new RunNotes();
+    for (let i = 0; i < MAX_RUN_NOTES + 5; i++) notes.add(`line ${i}\n  wrapped`);
+    notes.add("x".repeat(2000));
+    const lines = notes.text()!.split("\n");
+    expect(lines).toHaveLength(MAX_RUN_NOTES + 1);
+    expect(lines[0]).toBe("line 0 wrapped");
+    expect(lines.at(-1)).toBe("… and 6 more");
   });
 
   it("honours a configured staleness threshold", () => {

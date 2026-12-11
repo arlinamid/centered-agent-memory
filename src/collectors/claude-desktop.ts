@@ -1,13 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { normalizePath } from "../paths.js";
+import { desktopLeafDirs, normalizePath } from "../paths.js";
 import { upsertSession, usableTitle } from "../index/indexer.js";
 import { emptyStat, type Collector, type CollectorCtx, type SyncStat } from "./types.js";
 
 /**
- * Claude Desktop keeps only an index of its Claude Code sessions:
+ * Claude Desktop keeps only an index of its Code-tab sessions:
  * `claude-code-sessions/<account>/<org>/local_*.json`, with a `cliSessionId`
- * pointing at the transcript in `~/.claude/projects`.
+ * pointing at the transcript in the Claude Code profile. Since Desktop 4.16
+ * that index lives under `%LOCALAPPDATA%\Claude-Data\<package>` when the app
+ * has moved its data folder. The transcript itself is still Claude Code's.
  *
  * It produces no turns of its own — but it is the only place where a session
  * has a human title ("Komplex workflow bemutató"), because older transcripts
@@ -20,15 +22,17 @@ export const claudeDesktopCollector: Collector = {
 
   async sync(ctx: CollectorCtx): Promise<SyncStat> {
     const stat = emptyStat();
-    const root = ctx.roots.desktopSessions;
-    if (!fs.existsSync(root)) return stat;
+    const roots = desktopLeafDirs(ctx.roots.desktopSessions, ctx.roots.claudeDesktopData, "claude-code-sessions").filter(
+      (dir) => fs.existsSync(dir),
+    );
+    if (roots.length === 0) return stat;
 
     const findCli = ctx.hub.prepare("select id, title from sessions where tool = 'claude_code' and ext_id = ?");
     const setTitle = ctx.hub.prepare(
       "update sessions set title = ?, title_origin = 'desktop_index' where id = ? and title is null",
     );
 
-    for (const file of listMetaFiles(root)) {
+    for (const file of roots.flatMap((dir) => listMetaFiles(dir))) {
       let meta: {
         sessionId?: string;
         cliSessionId?: string;

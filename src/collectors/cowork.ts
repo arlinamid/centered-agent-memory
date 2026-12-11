@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { normalizePath } from "../paths.js";
+import { desktopLeafDirs, normalizePath } from "../paths.js";
 import { readJsonlFrom } from "../index/jsonl.js";
 import { addTurns, clearSession, upsertSession, usableTitle } from "../index/indexer.js";
 import { classifyFile, markRotated, recordFileSync } from "../index/watermarks.js";
@@ -10,7 +10,9 @@ import { emptyStat, type Collector, type CollectorCtx, type SyncStat } from "./t
 
 /**
  * Claude Desktop's local agent mode ("Cowork") runs each session in a sandbox
- * and mirrors a full CLAUDE_CONFIG_DIR to the host:
+ * and mirrors a full CLAUDE_CONFIG_DIR to the host. Since Desktop 4.16 that
+ * host folder may be `%LOCALAPPDATA%\Claude-Data\<package>` rather than
+ * `%APPDATA%\Claude`; every folder that still has data is read.
  *
  *   local-agent-mode-sessions/<account>/<org>/local_<sid>.json          meta
  *   local-agent-mode-sessions/<account>/<org>/local_<sid>/.claude/
@@ -26,10 +28,12 @@ export const coworkCollector: Collector = {
 
   async sync(ctx: CollectorCtx): Promise<SyncStat> {
     const stat = emptyStat();
-    const root = ctx.roots.coworkSessions;
-    if (!fs.existsSync(root)) return stat;
+    const roots = desktopLeafDirs(ctx.roots.coworkSessions, ctx.roots.claudeDesktopData, "local-agent-mode-sessions").filter(
+      (dir) => fs.existsSync(dir),
+    );
+    if (roots.length === 0) return stat;
 
-    for (const metaFile of listMetaFiles(root)) {
+    for (const metaFile of roots.flatMap((dir) => listMetaFiles(dir))) {
       try {
         syncSession(ctx, metaFile, stat);
       } catch (err) {
@@ -41,21 +45,38 @@ export const coworkCollector: Collector = {
   },
 };
 
-/** `<root>/<account>/<org>/local_*.json`; one "account" is the literal `skills-plugin`. */
-function listMetaFiles(root: string): string[] {
+/**
+ * Every folder that holds `local_*` sessions under a Cowork root: each
+ * `<account>/<org>` (one "account" is the literal `skills-plugin`) and the
+ * folders inside it. The persistent agent session lives one level down, as
+ * `<org>/agent/local_ditto_<org>.json`; any other non-session subfolder is
+ * read the same way so the next one is not missed either.
+ */
+export function coworkSessionParents(root: string): string[] {
   const out: string[] = [];
   for (const acct of safeDirs(root)) {
     for (const org of safeDirs(path.join(root, acct))) {
-      const dir = path.join(root, acct, org);
-      let names: string[];
-      try {
-        names = fs.readdirSync(dir);
-      } catch {
-        continue;
+      const orgDir = path.join(root, acct, org);
+      out.push(orgDir);
+      for (const sub of safeDirs(orgDir)) {
+        if (!sub.startsWith("local_")) out.push(path.join(orgDir, sub));
       }
-      for (const n of names) {
-        if (n.startsWith("local_") && n.endsWith(".json")) out.push(path.join(dir, n));
-      }
+    }
+  }
+  return out;
+}
+
+function listMetaFiles(root: string): string[] {
+  const out: string[] = [];
+  for (const dir of coworkSessionParents(root)) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      if (n.startsWith("local_") && n.endsWith(".json")) out.push(path.join(dir, n));
     }
   }
   return out;
@@ -115,6 +136,17 @@ function syncSession(ctx: CollectorCtx, metaFile: string, stat: SyncStat): void 
     return;
   }
 
+  // A sandbox can hold several main transcripts (the agent session restarts
+  // its CLI; a session can be resumed into a new one). Each is its own
+  // conversation with its own turn sequence: the one the meta points at keeps
+  // the session id, the others get `<sid>:<cliId>`. Sharing one id made them
+  // overwrite each other's turns.
+  const primary = primaryTranscript(
+    transcripts.filter((t) => !t.parentExtId),
+    meta.cliSessionId,
+  );
+  const mainExtId = (cliId: string) => (cliId === primary ? sid : `${sid}:${cliId}`);
+
   for (const t of transcripts) {
     const verdict = classifyFile(ctx.hub, "cowork", t.path, { repair: ctx.repair });
     if (verdict.action === "skip" || verdict.action === "missing") {
@@ -134,12 +166,12 @@ function syncSession(ctx: CollectorCtx, metaFile: string, stat: SyncStat): void 
 
     // One Cowork session can hold a main transcript and its subagents; each
     // becomes its own session, linked by the parent id.
-    const extId = t.parentExtId ? t.extId : sid;
+    const extId = t.parentExtId ? t.extId : mainExtId(t.extId);
     const sessionId = upsertSession(ctx.hub, {
       tool: "cowork",
       extId,
       sourceId: verdict.row.id,
-      parentExtId: t.parentExtId ? sid : null,
+      parentExtId: t.parentExtId ? mainExtId(t.parentExtId) : null,
       role: t.parentExtId ? "subagent" : "main",
       title: tmeta.title ?? usableTitle(meta.initialMessage),
       titleOrigin: tmeta.title ? tmeta.titleOrigin : meta.initialMessage ? "initial_message" : null,
@@ -168,6 +200,22 @@ function syncSession(ctx: CollectorCtx, metaFile: string, stat: SyncStat): void 
     tx();
     stat.sessions++;
   }
+}
+
+/** The main transcript the meta names; else the only one; else the newest. */
+function primaryTranscript(mains: ReadonlyArray<{ path: string; extId: string }>, cliSessionId: string | undefined): string | null {
+  if (cliSessionId && mains.some((t) => t.extId === cliSessionId)) return cliSessionId;
+  let best: { extId: string; mtime: number } | null = null;
+  for (const t of mains) {
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(t.path).mtimeMs;
+    } catch {
+      // A vanished file sorts last.
+    }
+    if (!best || mtime > best.mtime) best = { extId: t.extId, mtime };
+  }
+  return best?.extId ?? null;
 }
 
 /**

@@ -4,6 +4,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### A sync's errors can be read after the fact
+
+- **`cam doctor` and `cam_status` show what the last sync said.** The error and warning lines of a sync went to stderr only, so a run started by someone else — the scheduled task, or an agent in its sandbox — left "3 error(s) in the last sync" and no way to find out which. They are now kept with the run (`sync_runs.note`, at most 20 lines) and listed under the error count. The one-line freshness note on every MCP answer still carries only the count.
+- **A Codex store that exists but will not open names the likely cause.** SQLite says "unable to open database file"; cam now adds the code and, for an access failure, that an agent's sandbox is the usual reason and that the sync belongs outside it. When Codex marks its sandbox (`CODEX_SANDBOX`), cam says so for certain.
+
+### Codex Dot
+
+- **Dot conversations are not on disk, so cam cannot index them.** Dot, the assistant in the Codex desktop app, keeps its threads on the ChatGPT server: no rollout, no `threads` row, no catalog row. Documented in `docs/sources.md`.
+- **A `cam sync` started from Dot cannot read the Codex stores.** Dot's sandbox is stricter than a Codex task's, and all three Codex databases fail to open from inside it. The scheduled sync is unaffected.
+
+## [0.10.8] — 2026-11-08
+
+### Claude Desktop 4.16 moved its data folder
+
+- **Desktop and Cowork sessions are read from the folder the app actually uses.** Since Claude Desktop 4.16 the packaged app moves its data — the Code-tab session index, Cowork sessions, and the Cowork VM — to `%LOCALAPPDATA%\Claude-Data\<package family>` and leaves a lock file in `%APPDATA%\Claude`. cam was still reading the old folder, so a machine that had updated contributed nothing. Discovery follows the same candidates the backup tool verified: `Claude-Data` for the claude.ai and Store packages, the legacy roaming folder, the package `LocalCache` fallbacks, and the third-party profile (`Claude-3p`, now under LocalAppData). A folder counts only when it holds app data, and every such folder is indexed, so a half-moved profile does not hide the copy that remains.
+- **`CLAUDE_CONFIG_DIR` is the Claude Code profile.** Projects, plans and the CLI transcripts are read from it when it is set, otherwise from `~/.claude`.
+- **Code-tab transcripts keep their title and their project.** Claude Code 2.1, which Desktop's Code tab launches, writes the manual title in `customTitle` and in `<sessionId>/custom-title.json`, and records the opened folder as `relocatedCwd`. The per-record `cwd` then follows the shell into subfolders. cam was still reading the old `title` field and the first `cwd`, so a Code-tab session was untitled until the Desktop index happened to fill it in, and could be attributed to a subdirectory. The transcript stays in the Claude Code profile (`entrypoint` is `claude-desktop`); the Desktop folder remains the index.
+- **The Cowork VM disk is not a second transcript store.** `vm_bundles/claudevm.bundle/sessiondata.vhdx` holds session workspaces (ext4, mounted at `/sessions`). Measured again after the 4.x VM update: the conversation jsonl is not in that disk or in `rootfs.vhdx`. Transcripts stay in `local-agent-mode-sessions` when the app mirrored them, and Code-tab transcripts stay in the Claude Code profile. The old note that the disk was empty is withdrawn — the workspaces are there — but they are the session's files, not the conversation.
+
+### Codex and the ChatGPT desktop app
+
+- **Web-only ChatGPT threads are indexed from the desktop catalog.** The app (`ChatGPT.exe`) keeps those conversations in `~/.codex/sqlite/codex.db` and `codex-dev.db` (`local_thread_catalog`, `source_kind = chatgpt`), not in `state_5.sqlite`, and it does not write a rollout for them. They were missing from the index. cam now records each one by its title and its time. A thread that already has a rollout stays on that path. When both catalog files have the row, the later update wins.
+- **The short title wins over the prompt stored in `threads.title`.** The app's title is `threads.name`, and `session_index.jsonl` (`thread_name`) when that column is missing. A later sync replaces a prompt or a first-line stand-in with that name.
+- **`CODEX_HOME` is the Codex profile**, for this user only, the same way `CLAUDE_CONFIG_DIR` is for Claude Code.
+
 ## [0.10.7] — 2026-09-27
 
 ### Memory that survives a re-read, and a dream that survives a Codex update

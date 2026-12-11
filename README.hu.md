@@ -4,7 +4,7 @@
 
 # centered-agent-memory
 
-[![version](https://img.shields.io/badge/cam-v0.10.7-8B7355?style=flat&labelColor=2a2622)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/cam-v0.10.8-8B7355?style=flat&labelColor=2a2622)](CHANGELOG.md)
 [![CI](https://github.com/arlinamid/centered-agent-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/arlinamid/centered-agent-memory/actions/workflows/ci.yml)
 [![node](https://img.shields.io/badge/node-%3E%3D24-8B7355?style=flat&labelColor=2a2622)](https://github.com/arlinamid/centered-agent-memory/blob/main/README.hu.md#telep%C3%ADt%C3%A9s)
 
@@ -169,16 +169,18 @@ Minden válasz — a hibás is — az index korával végződik:
 
 | Eszköz | Forrás | Projekt-kulcs |
 |---|---|---|
-| Claude Code | `~/.claude/projects/<slug>/*.jsonl` + `<id>/subagents/*.jsonl` | rekordbeli `cwd` |
-| Codex | `~/.codex/state_5.sqlite` + a rollout fájlok | `threads.cwd` / `session_meta.cwd` |
+| Claude Code | `~/.claude/projects/<slug>/*.jsonl` (ha van, a `CLAUDE_CONFIG_DIR`) + `<id>/subagents/*.jsonl` | rekordbeli `cwd` |
+| Codex | `~/.codex` (`CODEX_HOME`): `state_5.sqlite` + rolloutok; webes szálak a `sqlite/codex.db`-ben | `threads.cwd` / `session_meta.cwd` |
 | Cursor | `<appdata>/Cursor/User/globalStorage/state.vscdb` | fájlútvonalak a beszélgetésből |
-| Cowork | `<appdata>/Claude/local-agent-mode-sessions/**` | `userSelectedFolders` |
-| Claude Desktop | `<appdata>/Claude/claude-code-sessions/**` | index + cím |
+| Cowork | a Claude Desktop adatmappájának `local-agent-mode-sessions/**` része | `userSelectedFolders` |
+| Claude Desktop | ugyanennek a mappának a `claude-code-sessions/**` része | index + cím |
 | Cursor előzmények | `<appdata>/Cursor/User/History/*/entries.json` | idő-korreláció bemenete |
 | Gemini CLI | `~/.gemini/tmp/<projekt>/chats/session-*.json` | `.project_root` a chatek mellett |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` + `history.jsonl` + `brain/**/*.md` | `workspace_uris` |
 | Devin CLI | `<appdata>/devin/cli/sessions.db` | `sessions.working_directory` |
 | Devin asztali / Windsurf | `~/.codeium/windsurf/cascade/<uuid>.pb` (titkosított; törzs a `cam get`-tel) | `workspace_uris` az élő language serverből |
+
+A Claude Desktop 4.16 óta ez az adatmappa a `%LOCALAPPDATA%\Claude-Data\<csomag>` (harmadik feles profilnál a `%LOCALAPPDATA%\Claude-3p`). A régi `%APPDATA%\Claude` a költözés után csak egy lock fájl; a cam minden olyan mappát használ, amelyben még van session.
 
 Az Antigravity beszélgetés-törzsei (`conversations/*.pb`) titkosítottak — mérve 7,998 bit entrópia bájtonként —, ezért az összefoglalót, a begépelt promptokat és az ügynök terv-dokumentumait indexeljük. A `cam get antigravity:<id>` az élő language servertől kéri a törzset. A Devin asztali / Windsurf Cascade ugyanez a titkosított store összefoglaló adatbázis nélkül: a `cam sync` a fájlnevet jegyzi, a `cam get devin:<id>` ugyanígy hozza a szöveget.
 

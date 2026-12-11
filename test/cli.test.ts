@@ -845,6 +845,21 @@ describe("doctor", () => {
     expect(stderr()).not.toContain("at Object.");
   });
 
+  it("keeps what the last sync said, so its errors can be read after the fact", async () => {
+    fs.mkdirSync(roots.codexStateDb, { recursive: true });
+    expect(await run(["sync", "--tool", "codex"])).toBe(EXIT_FAILED);
+    const note = withHub(
+      (db) => (db.prepare("select note from sync_runs order by id desc limit 1").get() as { note: string | null }).note,
+    );
+    expect(note).toMatch(/^codex: state_5\.sqlite: .*SQLITE_CANTOPEN.*sandbox/);
+
+    out = [];
+    await run(["doctor"]);
+    expect(stdout()).toContain("1 error(s) in the last sync");
+    expect(stdout()).toContain("the last sync said:");
+    expect(stdout()).toMatch(/codex: state_5\.sqlite: .*SQLITE_CANTOPEN/);
+  });
+
   it("points at rebuild when the text index is empty but chunks exist", async () => {
     await seed();
     withHub((db) => db.exec("insert into chunks_fts(chunks_fts) values('delete-all')"));

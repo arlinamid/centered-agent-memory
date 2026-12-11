@@ -21,6 +21,8 @@ export interface Freshness {
   ageMs: number | null;
   /** Errors reported by the last finished run. Non-zero means partial data. */
   errors: number;
+  /** What that run said: the error and warning lines, newest run only. */
+  notes: string[];
   turnsAdded: number;
   /** A sync holding the lock right now, so the numbers are still moving. */
   running: boolean;
@@ -36,12 +38,13 @@ interface RunRow {
   ended_ms: number;
   errors: number;
   turns_added: number;
+  note: string | null;
 }
 
 export function freshness(db: Db, nowMs = Date.now(), staleAfterMs = DEFAULT_STALE_MS): Freshness {
   const last = db
     .prepare(
-      `select started_ms, ended_ms, errors, turns_added from sync_runs
+      `select started_ms, ended_ms, errors, turns_added, note from sync_runs
        where ended_ms is not null order by ended_ms desc, id desc limit 1`,
     )
     .get() as RunRow | undefined;
@@ -64,6 +67,7 @@ export function freshness(db: Db, nowMs = Date.now(), staleAfterMs = DEFAULT_STA
     lastEndedMs: last?.ended_ms ?? null,
     ageMs,
     errors: last?.errors ?? 0,
+    notes: last?.note ? last.note.split("\n").filter(Boolean) : [],
     turnsAdded: last?.turns_added ?? 0,
     running: liveHolder(db, nowMs) !== null,
     stale: ageMs === null || ageMs > staleAfterMs,
@@ -71,6 +75,37 @@ export function freshness(db: Db, nowMs = Date.now(), staleAfterMs = DEFAULT_STA
     sessions: counts.s,
     turns: counts.t,
   };
+}
+
+/** Kept per run in `sync_runs.note`: enough to diagnose, never a log file. */
+export const MAX_RUN_NOTES = 20;
+const MAX_NOTE_CHARS = 400;
+
+/**
+ * What a sync said while it ran. These lines used to go to stderr and
+ * nowhere else, so a run started by someone else — a scheduled task, an agent
+ * in its sandbox — left "3 errors" and no way to find out which.
+ */
+export class RunNotes {
+  private readonly lines: string[] = [];
+  private dropped = 0;
+
+  add(message: string): void {
+    const line = message.replace(/\s+/g, " ").trim();
+    if (!line) return;
+    if (this.lines.length >= MAX_RUN_NOTES) {
+      this.dropped++;
+      return;
+    }
+    this.lines.push(line.length > MAX_NOTE_CHARS ? `${line.slice(0, MAX_NOTE_CHARS - 1)}…` : line);
+  }
+
+  /** Null when the run said nothing, so a clean run leaves the column empty. */
+  text(): string | null {
+    if (this.lines.length === 0) return null;
+    const more = this.dropped > 0 ? [`… and ${this.dropped} more`] : [];
+    return [...this.lines, ...more].join("\n");
+  }
 }
 
 /** Coarse on purpose: the decision it supports is "trust this or re-sync". */
@@ -117,6 +152,10 @@ export function describeFreshness(f: Freshness): string {
   L.push(`contents          ${f.sessions} session · ${f.turns} turn`);
   if (f.turnsAdded > 0) L.push(`last run          ${f.turnsAdded} new turn(s)`);
   if (f.errors > 0) L.push(`  ! ${f.errors} error(s) in the last sync`);
+  if (f.notes.length > 0) {
+    L.push(f.errors > 0 ? "    the last sync said:" : "  the last sync said:");
+    for (const n of f.notes) L.push(`      ${n}`);
+  }
   if (f.unfinished > 0) L.push(`  ! ${f.unfinished} interrupted run(s) (cam prune cleans these)`);
   if (f.running) L.push("  ! a sync is running");
   return L.join("\n");

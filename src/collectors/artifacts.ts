@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { Db } from "../db/open.js";
+import { desktopLeafDirs } from "../paths.js";
+import { coworkSessionParents } from "./cowork.js";
 import { emptyStat, readDirOrNull, type Collector, type CollectorCtx, type SyncStat } from "./types.js";
 
 /**
@@ -188,15 +190,14 @@ function collectPlans(ctx: CollectorCtx, stat: SyncStat): void {
 
 /** Cowork deliverables (`outputs/`): docx, pptx, research notes that exist nowhere else. */
 function collectCoworkOutputs(ctx: CollectorCtx, stat: SyncStat): void {
-  const root = ctx.roots.coworkSessions;
-  if (!fs.existsSync(root)) return;
-
-  for (const acct of dirs(root)) {
-    for (const org of dirs(path.join(root, acct))) {
-      const orgDir = path.join(root, acct, org);
-      for (const entry of dirs(orgDir)) {
+  const roots = desktopLeafDirs(ctx.roots.coworkSessions, ctx.roots.claudeDesktopData, "local-agent-mode-sessions").filter(
+    (dir) => fs.existsSync(dir),
+  );
+  for (const root of roots) {
+    for (const parent of coworkSessionParents(root)) {
+      for (const entry of dirs(parent)) {
         if (!entry.startsWith("local_")) continue;
-        const outDir = path.join(orgDir, entry, "outputs");
+        const outDir = path.join(parent, entry, "outputs");
         for (const file of walk(outDir, 2)) {
           try {
             const st = fs.statSync(file);

@@ -8,6 +8,8 @@ export interface ThreadFixture {
   id: string;
   cwd: string;
   title?: string | null;
+  /** Short title from `threads.name`. Wins over `title` when it reads like a title. */
+  name?: string | null;
   /** Literal ("exec", "vscode") or a raw JSON subagent descriptor. */
   source?: string;
   createdSec?: number;
@@ -27,21 +29,24 @@ export function writeCodexState(
   fs.mkdirSync(path.dirname(roots.codexStateDb), { recursive: true });
   fs.rmSync(roots.codexStateDb, { force: true });
   const db = new Database(roots.codexStateDb);
+  const withName = threads.some((t) => t.name !== undefined);
   db.exec(`
     CREATE TABLE threads (
       id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
       source TEXT, model_provider TEXT, cwd TEXT, title TEXT,
-      sandbox_policy TEXT, approval_mode TEXT
+      sandbox_policy TEXT, approval_mode TEXT${withName ? ", name TEXT" : ""}
     );
     CREATE TABLE thread_spawn_edges (
       parent_thread_id TEXT, child_thread_id TEXT, status TEXT
     );
   `);
   const ins = db.prepare(
-    "insert into threads(id, rollout_path, created_at, updated_at, source, cwd, title) values (?,?,?,?,?,?,?)",
+    withName
+      ? "insert into threads(id, rollout_path, created_at, updated_at, source, cwd, title, name) values (?,?,?,?,?,?,?,?)"
+      : "insert into threads(id, rollout_path, created_at, updated_at, source, cwd, title) values (?,?,?,?,?,?,?)",
   );
   for (const t of threads) {
-    ins.run(
+    const values = [
       t.id,
       t.rolloutPath ?? null,
       t.createdSec ?? 1_773_854_260,
@@ -49,10 +54,54 @@ export function writeCodexState(
       t.source ?? "exec",
       t.cwd,
       t.title ?? null,
-    );
+    ];
+    if (withName) values.push(t.name ?? null);
+    ins.run(...values);
   }
   const e = db.prepare("insert into thread_spawn_edges(parent_thread_id, child_thread_id, status) values (?,?,'done')");
   for (const [p, c] of edges) e.run(p, c);
+  db.close();
+}
+
+export interface CatalogFixture {
+  id: string;
+  title?: string | null;
+  sourceKind?: string;
+  createdSec?: number;
+  updatedSec?: number;
+  cwd?: string | null;
+}
+
+/** Desktop thread catalog (`sqlite/codex.db` or `codex-dev.db`). */
+export function writeChatgptCatalog(file: string, rows: CatalogFixture[]): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.rmSync(file, { force: true });
+  const db = new Database(file);
+  db.exec(`
+    CREATE TABLE local_thread_catalog (
+      thread_id TEXT PRIMARY KEY,
+      display_title TEXT,
+      source_created_at REAL,
+      source_updated_at REAL,
+      cwd TEXT,
+      source_kind TEXT
+    );
+  `);
+  const ins = db.prepare(
+    `insert into local_thread_catalog
+      (thread_id, display_title, source_created_at, source_updated_at, cwd, source_kind)
+     values (?,?,?,?,?,?)`,
+  );
+  for (const r of rows) {
+    ins.run(
+      r.id,
+      r.title ?? null,
+      r.createdSec ?? 1_773_854_260,
+      r.updatedSec ?? 1_773_859_265,
+      r.cwd ?? null,
+      r.sourceKind ?? "chatgpt",
+    );
+  }
   db.close();
 }
 

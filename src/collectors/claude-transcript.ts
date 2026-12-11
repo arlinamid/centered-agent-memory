@@ -31,7 +31,10 @@ export function extractMeta(lines: ReadonlyArray<JsonlLine>): TranscriptMeta {
     const rec = l.json as Record<string, unknown> | null;
     if (!rec) continue;
     if (typeof rec.sessionId === "string" && !meta.sessionId) meta.sessionId = rec.sessionId;
-    if (typeof rec.cwd === "string" && !meta.cwd) meta.cwd = rec.cwd;
+    // `relocatedCwd` is the session root. A record's own `cwd` follows the
+    // shell into subfolders (a toolchain, node_modules) and must not replace it.
+    if (rec.type === "relocated" && typeof rec.relocatedCwd === "string") meta.cwd = rec.relocatedCwd;
+    else if (typeof rec.cwd === "string" && !meta.cwd) meta.cwd = rec.cwd;
 
     const ts = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : Number.NaN;
     if (Number.isFinite(ts)) {
@@ -40,8 +43,10 @@ export function extractMeta(lines: ReadonlyArray<JsonlLine>): TranscriptMeta {
     }
 
     // A user-set title outranks a generated one, and later wins over earlier.
+    // Claude Code 2.1 (Desktop's Code tab included) writes the title in
+    // `customTitle`. Older transcripts use `title`.
     if (rec.type === "ai-title" || rec.type === "custom-title") {
-      const title = usableTitle(rec.title ?? rec.value ?? rec.content);
+      const title = usableTitle(rec.customTitle ?? rec.title ?? rec.value ?? rec.content);
       if (title && (rec.type === "custom-title" || meta.titleOrigin !== "custom-title")) {
         meta.title = title;
         meta.titleOrigin = rec.type;

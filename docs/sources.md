@@ -7,9 +7,12 @@ regression test.
 ## Claude Code
 
 ```
-~/.claude/projects/<cwd-slug>/<sessionId>.jsonl
-~/.claude/projects/<cwd-slug>/<sessionId>/subagents/<agentId>.jsonl
+<claude-config>/projects/<cwd-slug>/<sessionId>.jsonl
+<claude-config>/projects/<cwd-slug>/<sessionId>/subagents/<agentId>.jsonl
 ```
+
+`<claude-config>` is `CLAUDE_CONFIG_DIR` when that is set, otherwise
+`~/.claude`. Desktop's Code tab points at these files with `cliSessionId`.
 
 JSONL, one record per line. On the reference machine **13 kinds** of `type`
 occur; of these only `user` and `assistant` are conversation.
@@ -22,11 +25,18 @@ occur; of these only `user` and `assistant` are conversation.
 - **The `queue-operation` record contains the prompt text** before it becomes
   a `user` record. Indexing both would duplicate.
 - **Title:** `ai-title` (generated) and `custom-title` (manual). Manual wins,
-  a later one overwrites an earlier one. Older transcripts have neither —
-  their title comes from the Desktop index.
+  a later one overwrites an earlier one. Claude Code 2.1, which Desktop's
+  Code tab launches, stores the manual title in `customTitle` and also in
+  `<sessionId>/custom-title.json`. Older transcripts use `title`. A
+  transcript with neither still takes its title from the Desktop index.
+- **Session root:** a `relocated` record's `relocatedCwd` is the directory
+  the session was opened in. Later records' `cwd` follows the shell into
+  subfolders, so the project comes from `relocatedCwd` when it is present.
+  Desktop's Code tab sets `entrypoint` to `claude-desktop` on the same
+  records; the bytes stay in this file.
 - **The folder-name slug is lossy**: `Documents/tervek/vázlatok` →
-  `…-tervek-v-zlatok`. The project therefore always comes from the `cwd` in
-  the record, never from the folder name.
+  `…-tervek-v-zlatok`. The project therefore comes from `relocatedCwd` or the
+  first `cwd` in the records, never from the folder name.
 - **Every record in a subagent transcript carries the PARENT's `sessionId`.**
   Its identifier can only be the filename, otherwise it dissolves into the
   parent session.
@@ -34,8 +44,17 @@ occur; of these only `user` and `assistant` are conversation.
 ## Claude Desktop
 
 ```
-<appdata>/Claude/claude-code-sessions/<account>/<org>/local_*.json
+<claude-desktop-data>/claude-code-sessions/<account>/<org>/local_*.json
 ```
+
+`<claude-desktop-data>` is whichever folder actually holds the app. Since
+Claude Desktop 4.16 (2026-10) the packaged app moves that folder to
+`%LOCALAPPDATA%\Claude-Data\<package family>` (`claude_*` for the claude.ai
+build, `anthropicpbc.claude_*` for the Store build) and leaves a lock file
+in `%APPDATA%\Claude`. Older builds still use the roaming folder, or the
+package `LocalCache\Roaming\Claude` behind it. A third-party inference
+profile is `%LOCALAPPDATA%\Claude-3p` (previously `%APPDATA%\Claude-3p`).
+cam reads every one of these that still contains app data.
 
 **Index only**, no transcript: `title`, `cwd`, `model`, `completedTurns`,
 `createdAt`, `lastActivityAt`, and a `cliSessionId` that points at the Claude
@@ -53,11 +72,13 @@ There can be several accounts, and one "account" is a fake directory named
 ## Cowork (Claude Desktop local agent mode)
 
 ```
-<appdata>/Claude/local-agent-mode-sessions/<account>/<org>/local_<sid>.json     meta
-<appdata>/Claude/local-agent-mode-sessions/<account>/<org>/local_<sid>/
-    .claude/projects/<vm-slug>/<cliSessionId>.jsonl                            transcript
-    outputs/                                                                   products
+<claude-desktop-data>/local-agent-mode-sessions/<account>/<org>/local_<sid>.json   meta
+<claude-desktop-data>/local-agent-mode-sessions/<account>/<org>/local_<sid>/
+    .claude/projects/<vm-slug>/<cliSessionId>.jsonl                              transcript
+    outputs/                                                                     products
 ```
+
+The data folder is the same one as Claude Desktop's, above.
 
 The transcript format is **identical** to Claude Code's, so the same parser
 reads it.
@@ -68,24 +89,63 @@ reads it.
   projects, so each folder is recorded as evidence.
 - The `outputs/` folder holds finished products (docx, pptx, research note)
   that exist nowhere else.
-- The sandbox VM image (`vm_bundles/claudevm.bundle/sessiondata.vhdx`) has
-  **no** usable data: the session folders exist, but emptied; the conversation
-  is on the host.
+- The Cowork VM disk is
+  `<claude-desktop-data>/vm_bundles/claudevm.bundle/sessiondata.vhdx`: a
+  dynamic VHDX whose payload is a partitionless ext4 labelled `sessions`,
+  mounted at `/sessions`. It holds each session's workspace (the files the
+  session wrote). Re-measured after the 4.x VM update: the conversation
+  jsonl is not in that disk, nor in `rootfs.vhdx`. Transcripts stay in the
+  host mirror above when the app wrote one, and Code-tab transcripts stay
+  in the Claude Code profile.
 
 ## Codex
 
 ```
-~/.codex/state_5.sqlite          threads, thread_spawn_edges
+~/.codex/state_5.sqlite                 threads, thread_spawn_edges
+~/.codex/session_index.jsonl            id, thread_name
 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+~/.codex/sqlite/codex.db                local_thread_catalog  (and codex-dev.db)
 ```
 
-The `threads` table is the index, the rollout file is the text.
+`CODEX_HOME` moves this whole profile. It is this process's environment, so it
+applies only for the profile cam is running as.
+
+The `threads` table is the index, the rollout file is the text. ChatGPT
+desktop (the app is `ChatGPT.exe`; its profile is `web\Codex` under the
+Store package or `%APPDATA%\Codex`) also writes web-only threads into the
+catalog databases. Those rows are not in `state_5.sqlite` and they have no
+rollout on disk.
 
 - **`created_at` and `updated_at` are in SECONDS**, every other source in
   milliseconds. Without conversion every Codex session would fall in 1970.
 - **`title` is not a title on most rows**, but an embedded prompt (on the
   reference machine 739 of 917 are longer than 200 characters). A length gate
   is needed, and a fallback to the first line of the first user message.
+  **`name` is the title the app shows**, and `session_index.jsonl`'s
+  `thread_name` is the same name when the column is missing. Either one
+  replaces a prompt that was stored as the title.
+- **Web-only threads** are `local_thread_catalog` rows with
+  `source_kind = chatgpt` in `sqlite/codex.db` and `sqlite/codex-dev.db`.
+  The messages are not on disk (the app's `web\Codex\artifact-sessions`
+  store was empty on the reference machine), so the index keeps the title
+  and the time. A thread that is already in `state_5` stays on the rollout
+  path. When both catalog files have the row, the later `source_updated_at`
+  wins.
+- **Codex Dot conversations are not on disk at all.** Dot, the assistant in
+  the Codex desktop app (26.12), keeps its threads on the ChatGPT server
+  (`codex://dots`, `/dots/<id>`). Measured on the reference machine on a day
+  of Dot use: no rollout under `sessions/`, no `threads` row, no
+  `local_thread_catalog` row (the catalog knows `chatgpt`, `vscode` and
+  `cli`), nothing in `logs_2.sqlite`. The only trace is a `dot-share-receipts`
+  key in `.codex-global-state.sqlite`. cam cannot index Dot, not even by
+  title.
+- **A sync started from Codex Dot cannot read the Codex stores.** Dot runs
+  commands in a stricter sandbox than a Codex task, and from there
+  `state_5.sqlite`, `codex.db` and `codex-dev.db` exist but fail to open
+  (`SQLITE_CANTOPEN`). The same command outside the sandbox, and under plain
+  `codex sandbox`, reads them. cam says so in the error, which it now keeps
+  in `sync_runs.note` for `cam doctor` to show; the scheduled sync, which
+  runs outside any sandbox, is the one that indexes Codex.
 - **`session_meta.payload.id` is the thread identifier; `session_id` on a
   subagent is the PARENT's.** Joining on the wrong field puts every subagent
   with the parent.
